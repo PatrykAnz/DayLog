@@ -1,8 +1,9 @@
 from auth.azure_auth import azure_auth, set_secret, get_secret
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import RedirectResponse
 from datetime import date, datetime, timedelta
 import os
+import secrets
 import time
 import requests
 import uvicorn
@@ -20,6 +21,7 @@ TOKEN_URL = "https://wbsapi.withings.net/v2/oauth2"
 GET_MEASUREMENTS_URL = "https://wbsapi.withings.net/measure?action=getmeas"
 
 app = FastAPI()
+OAUTH_STATE = secrets.token_urlsafe(16)
 
 WITHINGS_CLIENT_ID_SECRET = os.environ.get("WITHINGS_CLIENT_ID_SECRET", "withings-client-id")
 WITHINGS_CLIENT_SECRET_SECRET = os.environ.get("WITHINGS_CLIENT_SECRET_SECRET", "withings-client-secret")
@@ -42,15 +44,18 @@ def get_client_creds():
 @app.get("/")
 def root():
     client_id, _ = get_client_creds()
-    url = f"{AUTHORIZE_URL}?response_type=code&client_id={client_id}&state=OK&scope=user.metrics&redirect_uri=http://localhost:8081/callback"
+    url = f"{AUTHORIZE_URL}?response_type=code&client_id={client_id}&state={OAUTH_STATE}&scope=user.metrics&redirect_uri=http://localhost:8081/callback"
     return RedirectResponse(url=url)
 
 @app.get("/callback")
-def callback(code: str):
-    return get_access_token(code)
+def callback(code: str, state: str):
+    if not secrets.compare_digest(state.encode(), OAUTH_STATE.encode()):
+        raise HTTPException(status_code=403, detail="Invalid state")
+    if not get_access_token(code):
+        raise HTTPException(status_code=502, detail="Withings rejected the login")
+    return {"status": "connected"}
 
 def get_access_token(code: str):
-    log.info(f"Code received: {code}")
     client_id, client_secret = get_client_creds()
     params = {
         "action": "requesttoken",
@@ -62,8 +67,6 @@ def get_access_token(code: str):
     }
     req = requests.post(TOKEN_URL, params)
     resp = req.json()
-    log.info(f"Token response: {resp}")
-    
     if resp.get("status") == 0:
         body = resp.get("body")
         set_secret(WITHINGS_ACCESS_TOKEN_SECRET, body.get("access_token"))
@@ -71,9 +74,9 @@ def get_access_token(code: str):
         set_secret(WITHINGS_USERID_SECRET, body.get("userid"))
         log.info("Tokens saved to Azure Key Vault")
         sync_last_7_days()
-    else:
-        log.warning(f"Token request failed with status {resp.get('status')}")
-    return resp
+        return True
+    log.warning(f"Token request failed with status {resp.get('status')}")
+    return False
 
 def refresh_token_manual():
     client_id, client_secret = get_client_creds()
@@ -264,12 +267,9 @@ if __name__ == "__main__":
     sync_mode = os.environ.get("SYNC_MODE", "last_7_days")
     
     if sync_mode == "server":
-        uvicorn.run(app, host="0.0.0.0", port=8081)
-    elif sync_mode == "year":
-        if has_tokens():
-            sync_year()
-    elif sync_mode == "last_7_days":
-        if has_tokens():
-            sync_last_7_days()
-    else:
-        uvicorn.run(app, host="0.0.0.0", port=8081)
+        # The callback URL contains the login code, so keep it out of the access log.
+        uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"), port=8081, access_log=False)
+    elif sync_mode not in ("year", "last_7_days"):
+        raise SystemExit(f"Unknown SYNC_MODE: {sync_mode}")
+    elif has_tokens():
+        sync_year() if sync_mode == "year" else sync_last_7_days()
